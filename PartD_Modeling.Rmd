@@ -1,0 +1,477 @@
+---
+title: "Predictive Modeling: Real Price Growth in Medicare Part D"
+subtitle: "Capstone: What Drove Medicare Part D Spending, 2019–2023?"
+author: "Charles Oteng"
+date: "December 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.8, fig.align = "center")
+```
+
+# Introduction
+
+## Research question and problem type
+
+My capstone asks what drove growth in Medicare Part D spending from 2019 to 2023: the high cost of a drug, or the lack of competition (being **single-source**, with only one manufacturer). The previous notebook (EDA and diagnostics) found that single-source drugs had much faster real price growth and that cost and market structure are tangled together.
+
+This notebook asks a predictive version of that question:
+
+> **Using only a drug's 2019 characteristics, how well can we predict its real (inflation-adjusted) price growth from 2019 to 2023, and which characteristics drive the prediction?**
+
+* **Target:** annualized real price growth, % per year (continuous), so this is a **regression** problem.
+* **Metrics:** RMSE (Root Mean Squared Error, in percentage points per year), R², and MAE (Mean Absolute Error) as a supplement.
+
+## Setup
+
+```{r packages}
+library(readxl)    # read the Excel workbook
+library(dplyr)     # data manipulation
+library(tidyr)     # reshaping
+library(ggplot2)   # plots
+library(car)       # VIF
+library(glmnet)    # lasso regression
+library(ranger)    # random forest
+library(gbm)       # gradient boosting
+library(knitr)     # tables
+
+set.seed(2026)                      # reproducible split, folds and models
+data_file <- "PartD_Tableau_Data.xlsx"
+theme_set(theme_minimal(base_size = 12))
+```
+
+# Data Preparation
+
+## Load and build features
+
+I rebuild the analytic sample from the raw workbook so this notebook runs on its own. The features are the ones chosen in the diagnostics notebook after fixing multicollinearity: one volume measure plus ratios, instead of four overlapping size measures.
+
+```{r load}
+drug_year  <- read_excel(data_file, sheet = "drug_year")
+drug_level <- read_excel(data_file, sheet = "drug_level")
+
+# 2019 covariates for each drug
+x2019 <- drug_year %>%
+  filter(year == 2019) %>%
+  select(drug, spending, claims, beneficiaries, dosage_units)
+
+df <- drug_level %>%
+  inner_join(x2019, by = "drug") %>%
+  transmute(
+    drug,
+    y                   = price_growth_pct,                       # target
+    single_source       = factor(single_source, levels = c("Multi-source", "Single-source")),
+    cost_band           = factor(cost_band, levels = c("Low-cost (<25th)", "25th-<75th",
+                                                       "75th-<95th", "High-cost (95th-<99th)")),
+    log_claims          = log(claims),                            # volume
+    log_per_bene        = log(per_bene_2019),                     # cost tier
+    log_units_per_claim = log(dosage_units / claims)              # dose intensity
+  )
+
+cat(nrow(df), "drugs;", sum(is.na(df)), "missing values\n")
+```
+
+Variables **not** used, carried over from the diagnostics notebook:
+
+* `n_mftr_2019` (number of manufacturers): single-source status is defined from it, so it would duplicate a feature and leak information.
+* `spending`, `beneficiaries`, `dosage_units` and `cost_pctile`: near-duplicates of the kept features (VIFs up to 97).
+* `glp1`: only one GLP-1 drug in the sample (near-zero variance).
+* `spend_growth_pct`: measured over the same 2019–2023 window as the target, so it would leak future information.
+
+## Train/test split (stratified 80/20)
+
+I split **before** any step that learns from the data (winsorizing limits, scaling), so that nothing about the test set leaks into training.
+
+The diagnostics notebook found that the single-source share is very uneven across cost bands (18% in the low-cost band, about 90% in the top two bands). A plain random split could leave the small groups, such as the 5 multi-source high-cost drugs, almost absent from one side. I therefore **stratify** by single-source status × cost band, taking 80% of each of the 8 groups for training.
+
+```{r split}
+strata    <- interaction(df$single_source, df$cost_band, drop = TRUE)
+train_idx <- unlist(lapply(split(seq_len(nrow(df)), strata),
+                           function(i) sample(i, round(0.8 * length(i)))))
+train <- df[train_idx, ]
+test  <- df[-train_idx, ]
+
+cat("Training:", nrow(train), "drugs | Test:", nrow(test), "drugs\n")
+
+# Check that the split preserved the group shares
+bind_rows(train = count(train, cost_band, single_source),
+          test  = count(test,  cost_band, single_source), .id = "set") %>%
+  group_by(set, cost_band) %>% mutate(pct = round(100 * n / sum(n))) %>%
+  filter(single_source == "Single-source") %>%
+  select(set, cost_band, pct_single_source = pct) %>%
+  pivot_wider(names_from = set, values_from = pct_single_source) %>%
+  kable(caption = "% single-source by cost band, training vs. test")
+```
+
+The single-source share is nearly identical in both sets, so the test set is a fair stand-in for new drugs.
+
+## Outliers: winsorize the target using training limits only
+
+The diagnostics notebook kept extreme price changes (they are real market events) but capped them at the 1st and 99th percentiles so a few drugs cannot dominate squared-error models. The limits are computed **on the training set only** and then applied to both sets.
+
+```{r winsorize}
+lims <- quantile(train$y, c(0.01, 0.99))
+cap  <- function(v) pmin(pmax(v, lims[1]), lims[2])
+train$y_w <- cap(train$y)
+test$y_w  <- cap(test$y)
+cat("Caps (training 1st/99th percentiles):", round(lims, 1), "% per year\n")
+cat("Values capped: training", sum(train$y != train$y_w), "| test", sum(test$y != test$y_w), "\n")
+```
+
+The models are trained and primarily evaluated on the capped target. Section 5 also reports test performance on the raw, uncapped target.
+
+## Encoding and scaling
+
+* **Encoding:** `single_source` is a binary indicator (1 = single-source). `cost_band` has four levels and is **one-hot encoded** with `model.matrix`, which creates three dummy columns and uses the low-cost band as the reference level (dropping one level avoids perfect collinearity in the linear models).
+* **Scaling:** the three numeric features are standardized (mean 0, SD 1) using the **training** mean and SD. Scaling is required for the lasso, whose penalty treats all coefficients on the same scale, and it makes the linear coefficients comparable. Tree models do not need scaling, but using the same inputs for every model keeps the comparison fair.
+
+```{r encode-scale}
+num_vars <- c("log_claims", "log_per_bene", "log_units_per_claim")
+mu    <- sapply(train[num_vars], mean)   # learned from training data only
+sigma <- sapply(train[num_vars], sd)
+
+make_X <- function(d) {
+  d[num_vars] <- sweep(sweep(d[num_vars], 2, mu), 2, sigma, "/")
+  X <- model.matrix(~ single_source + log_claims + log_per_bene +
+                      log_units_per_claim + cost_band, data = d)[, -1]   # drop intercept
+  colnames(X) <- c("single_source", "log_claims", "log_per_bene", "log_units_per_claim",
+                   "band_25_75", "band_75_95", "band_high_cost")
+  as.data.frame(X)
+}
+X_train <- make_X(train); y_train <- train$y_w
+X_test  <- make_X(test);  y_test  <- test$y_w
+
+kable(head(X_train), digits = 2, caption = "Model-ready features (first rows of training set)")
+round(colMeans(X_train[num_vars]), 3)   # ~0 after scaling
+```
+
+## Class imbalance
+
+The target is continuous, so SMOTE and class weights, which are designed for a categorical target, do not apply here. The imbalance found in the diagnostics notebook is in a **feature** (single-source status within cost bands), and I handle it in two ways:
+
+1. **Stratified train/test split and stratified cross-validation folds**, so every group, including the small multi-source high-cost group, appears in each training fold and in the test set.
+2. **Including cost band in every model**, so a model can learn that the single-source gap differs by band and does not mistake "high-cost" for "single-source".
+
+(The propensity-score trimming and weighting from the diagnostics notebook is a causal-inference fix. It belongs in the DoubleML stage of the capstone, where the goal is an unbiased treatment effect, not the best out-of-sample prediction.)
+
+## Multicollinearity check after encoding
+
+Adding the cost-band dummies brings back some overlap with `log_per_bene`, since the bands are cut from cost per beneficiary:
+
+```{r vif}
+vif_tab <- vif(lm(y_train ~ ., data = X_train))
+kable(data.frame(feature = names(vif_tab), VIF = round(vif_tab, 2)), row.names = FALSE,
+      caption = "VIF of the final feature set (training data)")
+```
+
+Two VIFs are moderately high (between 5 and 10) but below the "serious" threshold of 10. This matters for interpreting individual coefficients in plain linear regression, but much less for prediction. The lasso handles it by shrinking redundant coefficients, and the tree models are not affected by correlated inputs.
+
+# Model Building: The Tournament
+
+I compare a baseline and four algorithms, from simple to flexible:
+
+| Model | Why include it |
+|---|---|
+| **Baseline** (predict the training mean) | Any useful model must beat this. |
+| **Linear regression (OLS)** | Simple, interpretable benchmark. |
+| **Lasso regression** | Linear, with an L1 penalty that shrinks or removes weak and redundant features. |
+| **Random forest** | Averages many decision trees; captures non-linear effects and interactions. |
+| **Gradient boosting (GBM)** | Builds shallow trees one after another, each correcting the last; often the strongest on tabular data. |
+
+All tuning uses **5-fold cross-validation on the training set only**. The test set is touched once, at the end.
+
+```{r folds}
+# Stratified 5-fold CV folds (same strata as the train/test split)
+train_strata <- interaction(train$single_source, train$cost_band, drop = TRUE)
+folds <- integer(nrow(train))
+for (s in levels(train_strata)) {
+  i <- which(train_strata == s)
+  folds[i] <- sample(rep(1:5, length.out = length(i)))
+}
+table(folds)
+
+rmse <- function(pred, obs) sqrt(mean((obs - pred)^2))
+
+# Generic CV helper: fit_fun(Xtr, ytr) must return a function that predicts on new X
+cv_rmse <- function(fit_fun) {
+  mean(sapply(1:5, function(k) {
+    predictor <- fit_fun(X_train[folds != k, ], y_train[folds != k])
+    rmse(predictor(X_train[folds == k, ]), y_train[folds == k])
+  }))
+}
+```
+
+## Model 1: Baseline and linear regression
+
+```{r ols}
+cv_base <- cv_rmse(function(X, y) { m <- mean(y); function(Xn) rep(m, nrow(Xn)) })
+cv_ols  <- cv_rmse(function(X, y) { f <- lm(y ~ ., data = X); function(Xn) predict(f, Xn) })
+
+ols <- lm(y_train ~ ., data = X_train)
+summary(ols)
+```
+
+Linear regression has no hyperparameters to tune.
+
+## Model 2: Lasso regression
+
+**Hyperparameter:** λ (lambda), the strength of the penalty. A larger λ shrinks more coefficients toward zero; λ = 0 is ordinary linear regression. `cv.glmnet` tries a sequence of λ values using the same stratified folds.
+
+```{r lasso}
+lasso_cv <- cv.glmnet(as.matrix(X_train), y_train, alpha = 1, foldid = folds)
+plot(lasso_cv)
+title("Lasso: cross-validated error across lambda", line = 2.5)
+
+cat("Best lambda:", round(lasso_cv$lambda.min, 4),
+    "| CV RMSE:", round(sqrt(min(lasso_cv$cvm)), 3), "\n")
+cv_lasso <- sqrt(min(lasso_cv$cvm))
+```
+
+The curve is flat near its minimum: a light penalty fits about as well as no penalty, which is consistent with the features being few and mostly informative.
+
+## Model 3: Random forest
+
+**Hyperparameters tuned:**
+
+* `mtry`: how many features each split may choose from. Small values make trees more different from one another; large values make each tree stronger.
+* `min.node.size`: the smallest number of drugs allowed in a leaf. Larger values make smoother, less overfit trees.
+
+The number of trees is fixed at 500, which is enough for the error to stabilize.
+
+```{r rf-tune}
+rf_grid <- expand.grid(mtry = 1:4, min.node.size = c(5, 10, 20, 40))
+rf_grid$cv_rmse <- apply(rf_grid, 1, function(g) {
+  cv_rmse(function(X, y) {
+    f <- ranger(y ~ ., data = cbind(X, y = y), num.trees = 500,
+                mtry = g[["mtry"]], min.node.size = g[["min.node.size"]], seed = 1)
+    function(Xn) predict(f, Xn)$predictions
+  })
+})
+best_rf <- rf_grid[which.min(rf_grid$cv_rmse), ]
+kable(head(rf_grid[order(rf_grid$cv_rmse), ], 6), digits = 3, row.names = FALSE,
+      caption = "Random forest tuning: best 6 of 16 settings")
+```
+
+```{r rf-tune-plot, fig.height=3.8}
+ggplot(rf_grid, aes(x = factor(min.node.size), y = cv_rmse, color = factor(mtry), group = mtry)) +
+  geom_line() + geom_point(size = 2) +
+  labs(x = "min.node.size", y = "CV RMSE (pts/year)", color = "mtry",
+       title = "Random forest: effect of mtry and leaf size")
+```
+
+```{r rf-fit}
+rf <- ranger(y ~ ., data = cbind(X_train, y = y_train), num.trees = 500,
+             mtry = best_rf$mtry, min.node.size = best_rf$min.node.size,
+             importance = "permutation", seed = 1)
+cv_rf <- best_rf$cv_rmse
+```
+
+## Model 4: Gradient boosting (GBM)
+
+**Hyperparameters tuned:**
+
+* `interaction.depth`: depth of each tree (1 = single splits, no interactions; higher = more complex interactions).
+* `shrinkage`: learning rate; smaller values learn more slowly and need more trees but usually generalize better.
+* `n.trees`: number of boosting rounds, chosen by cross-validation for each setting to stop before overfitting.
+
+```{r gbm-tune}
+gbm_grid <- expand.grid(depth = 1:4, shrinkage = c(0.01, 0.05))
+gbm_grid$best_trees <- NA; gbm_grid$cv_rmse <- NA
+for (i in seq_len(nrow(gbm_grid))) {
+  errs <- sapply(1:5, function(k) {
+    f <- gbm(y ~ ., data = cbind(X_train[folds != k, ], y = y_train[folds != k]),
+             distribution = "gaussian", n.trees = 1500,
+             interaction.depth = gbm_grid$depth[i], shrinkage = gbm_grid$shrinkage[i],
+             n.minobsinnode = 10, bag.fraction = 0.8, verbose = FALSE)
+    p <- predict(f, X_train[folds == k, ], n.trees = 1:1500)  # predictions after each round
+    colMeans((y_train[folds == k] - p)^2)                     # MSE after each round
+  })
+  mse_by_trees <- rowMeans(errs)
+  gbm_grid$best_trees[i] <- which.min(mse_by_trees)
+  gbm_grid$cv_rmse[i]    <- sqrt(min(mse_by_trees))
+}
+best_gbm <- gbm_grid[which.min(gbm_grid$cv_rmse), ]
+kable(gbm_grid[order(gbm_grid$cv_rmse), ], digits = 3, row.names = FALSE,
+      caption = "Gradient boosting tuning (n.trees chosen by CV for each setting)")
+```
+
+```{r gbm-fit}
+set.seed(2026)
+gb <- gbm(y ~ ., data = cbind(X_train, y = y_train), distribution = "gaussian",
+          n.trees = best_gbm$best_trees, interaction.depth = best_gbm$depth,
+          shrinkage = best_gbm$shrinkage, n.minobsinnode = 10, bag.fraction = 0.8,
+          verbose = FALSE)
+cv_gbm <- best_gbm$cv_rmse
+```
+
+**Tuning takeaway:** for the random forest, the more constrained settings won: only 2 features per split and the largest leaves tested. With about 940 training drugs and a noisy target, flexible forests start fitting noise. For boosting, the deeper trees did best, but cross-validation stopped them early (only `r best_gbm$best_trees` rounds), which plays the same protective role. The spread across all eight boosting settings is small (CV RMSE `r round(min(gbm_grid$cv_rmse), 2)` to `r round(max(gbm_grid$cv_rmse), 2)`), so boosting is not very sensitive to these choices on this data.
+
+# Model Evaluation
+
+## Test-set performance
+
+Each tuned model now predicts the 20% test set it has never seen.
+
+```{r evaluate}
+metrics <- function(pred, obs) c(RMSE = rmse(pred, obs),
+                                 R2   = 1 - sum((obs - pred)^2) / sum((obs - mean(obs))^2),
+                                 MAE  = mean(abs(obs - pred)))
+preds <- list(
+  "Baseline (mean)"   = rep(mean(y_train), nrow(X_test)),
+  "Linear regression" = predict(ols, X_test),
+  "Lasso"             = as.numeric(predict(lasso_cv, as.matrix(X_test), s = "lambda.min")),
+  "Random forest"     = predict(rf, X_test)$predictions,
+  "Gradient boosting" = predict(gb, X_test, n.trees = best_gbm$best_trees)
+)
+results <- as.data.frame(t(sapply(preds, metrics, obs = y_test)))
+results$CV_RMSE_train <- c(cv_base, cv_ols, cv_lasso, cv_rf, cv_gbm)
+results <- results[, c("CV_RMSE_train", "RMSE", "R2", "MAE")]
+kable(results, digits = 3,
+      col.names = c("CV RMSE (training)", "Test RMSE", "Test R-squared", "Test MAE"),
+      caption = "Model comparison (target: real price growth, % per year, capped)")
+```
+
+```{r evaluate-raw}
+# Robustness: the same predictions scored against the raw, uncapped test target
+results_raw <- as.data.frame(t(sapply(preds, metrics, obs = test$y)))
+kable(results_raw, digits = 3, caption = "Test performance against the raw (uncapped) target")
+```
+
+```{r metric-plot, fig.height=3.6}
+results %>% mutate(model = factor(rownames(results), levels = rownames(results))) %>%
+  select(model, `Test RMSE` = RMSE, `Test R²` = R2) %>%
+  pivot_longer(-model) %>%
+  ggplot(aes(x = value, y = model, fill = model == rownames(results)[which.min(results$RMSE)])) +
+  geom_col() +
+  facet_wrap(~ name, scales = "free_x") +
+  scale_fill_manual(values = c("grey70", "#7B4EA3"), guide = "none") +
+  labs(x = NULL, y = NULL, title = "Test-set RMSE (lower is better) and R² (higher is better)")
+```
+
+```{r best, include=FALSE}
+best_name <- rownames(results)[which.min(results$RMSE)]
+best_pred <- preds[[best_name]]
+```
+
+## Predicted vs. actual and residuals
+
+```{r pred-actual, fig.height=4.2}
+diag_df <- data.frame(actual = y_test, predicted = best_pred,
+                      single_source = test$single_source)
+ggplot(diag_df, aes(x = predicted, y = actual, color = single_source)) +
+  geom_abline(linetype = "dashed") +
+  geom_point(alpha = 0.6) +
+  scale_color_manual(values = c("Single-source" = "#7B4EA3", "Multi-source" = "#4682B4"),
+                     name = NULL) +
+  labs(x = "Predicted (% per year)", y = "Actual (% per year)",
+       title = paste0(best_name, ": predicted vs. actual (test set)"),
+       subtitle = "Dashed line = perfect prediction")
+```
+
+```{r residuals, fig.height=3.6}
+ggplot(diag_df, aes(x = predicted, y = actual - predicted)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_point(alpha = 0.5, color = "grey30") +
+  geom_smooth(method = "loess", se = FALSE, color = "#B22222") +
+  labs(x = "Predicted (% per year)", y = "Residual (actual − predicted)",
+       title = paste0(best_name, ": residuals (test set)"))
+```
+
+## Interpretation: which model won, and why
+
+```{r interp-numbers, include=FALSE}
+r <- results
+base_rmse <- r["Baseline (mean)", "RMSE"]
+gain <- 100 * (base_rmse - r[best_name, "RMSE"]) / base_rmse
+```
+
+**`r best_name` performed best on the test set**, with RMSE = `r round(r[best_name, "RMSE"], 2)` percentage points per year and R² = `r round(r[best_name, "R2"], 2)`. That is a `r round(gain)`% reduction in error compared with simply predicting the average.
+
+Key points:
+
+* **Every model clearly beats the baseline**, and the baseline's R² is about 0, as expected. A drug's 2019 characteristics carry real information about its future price growth.
+* **The models are close to one another.** The gap between the best and worst real model is a fraction of a percentage point of RMSE, and the cross-validation results on the training set rank them similarly. With a test set of `r nrow(test)` drugs, differences this small are partly luck of the split. The honest conclusion is that the tree models are **slightly** better, not dramatically better.
+* **Why the tree models edge ahead:** they can capture non-linear patterns that a straight line cannot. The EDA scatterplot showed that the gap between single-source and multi-source drugs changes shape across the cost range (for multi-source drugs, price growth dips in the middle of the cost range and rises at both ends). Trees model this directly; linear models need it specified by hand.
+* **Why linear and lasso nearly tie:** the lasso's best penalty is small. It removes the redundant cost features (cost per beneficiary and two of the cost-band dummies), but those carried little information beyond single-source status, so its predictions barely differ from ordinary regression. The lasso's value here is interpretive: it shows which features are dispensable.
+* **The ceiling is modest (R² around 0.3).** Most of the variation in price growth comes from things not in this dataset: patent expirations, new generic entrants, shortages, rebate deals and clinical changes. This is why the capstone uses these models as *nuisance* models inside double machine learning, to adjust for observed differences, rather than as a forecasting tool.
+* **On the raw target,** R² falls for every model because a handful of extreme price swings (up to about 97% per year) are inherently unpredictable from 2019 data. The two tree models still lead, with gradient boosting slightly ahead of the random forest on this version, another sign that the two are effectively tied.
+
+# Feature Importance
+
+I use each model family's own importance measure and then compare them.
+
+## Random forest: permutation importance
+
+Permutation importance measures how much the forest's prediction error grows when one feature's values are randomly shuffled, breaking its link with the target.
+
+```{r imp-rf, fig.height=3.6}
+imp_rf <- data.frame(feature = names(importance(rf)), importance = importance(rf))
+ggplot(imp_rf, aes(x = importance, y = reorder(feature, importance))) +
+  geom_col(fill = "#7B4EA3") +
+  labs(x = "Increase in MSE when shuffled", y = NULL,
+       title = "Random forest: permutation importance")
+```
+
+## Gradient boosting: relative influence
+
+```{r imp-gbm, fig.height=3.6}
+imp_gb <- summary(gb, plotit = FALSE)
+ggplot(imp_gb, aes(x = rel.inf, y = reorder(var, rel.inf))) +
+  geom_col(fill = "#4682B4") +
+  labs(x = "Relative influence (%)", y = NULL,
+       title = "Gradient boosting: relative influence")
+```
+
+## Lasso: standardized coefficients
+
+Because the numeric features were standardized, each coefficient is the change in predicted price growth (percentage points per year) for a one-SD change in that feature. For the dummies, it is the difference from the reference group (multi-source; low-cost band).
+
+```{r imp-lasso, fig.height=3.6}
+co <- as.matrix(coef(lasso_cv, s = "lambda.min"))[-1, 1]
+coef_df <- data.frame(feature = names(co), coef = co)
+ggplot(coef_df, aes(x = coef, y = reorder(feature, coef), fill = coef > 0)) +
+  geom_col() +
+  geom_vline(xintercept = 0) +
+  scale_fill_manual(values = c("#B22222", "#1B9E77"), guide = "none") +
+  labs(x = "Coefficient (pts/year)", y = NULL, title = "Lasso: standardized coefficients")
+kable(coef_df, digits = 3, row.names = FALSE, caption = "Lasso coefficients (0 = removed by the penalty)")
+```
+
+## What drove the predictions
+
+```{r imp-numbers, include=FALSE}
+ss_coef <- co[["single_source"]]
+top_rf  <- imp_rf$feature[which.max(imp_rf$importance)]
+top_gb  <- as.character(imp_gb$var[1])
+```
+
+* **Single-source status is the strongest predictor in every model.** It is the top feature for the random forest (`r top_rf`) and for gradient boosting (`r top_gb`), and the lasso estimates that single-source drugs grow about **`r round(ss_coef, 1)` percentage points per year faster**, holding the other features fixed. This is close to, though slightly below, the capstone's DoubleML estimate of 6 to 8 points.
+* **Cost tier matters much less once competition is accounted for.** Cost per beneficiary ranks second in the random forest, partly because it is correlated with single-source status. But the lasso sets its coefficient to zero, removes two of the three cost-band dummies, and gives the middle band only a small negative coefficient; gradient boosting gives the cost-band dummies no influence at all. This supports the capstone's central finding: high cost is largely a stand-in for lack of competition, not a driver of price growth by itself.
+* **Volume and dose intensity add a little.** High-volume drugs (more claims) tend to have slightly slower price growth, consistent with widely used drugs facing more generic competition and price pressure.
+
+**Caution:** feature importance explains what the model uses to predict; it is not proof of cause. The causal claim in the capstone rests on the DoubleML and causal forest analysis, which adjusts for confounding in a way these predictive models do not.
+
+# Summary
+
+| Step | What I did |
+|---|---|
+| Feature engineering | One-hot encoded cost band; binary single-source indicator; log transforms; standardized numeric features using training statistics; excluded leaking and redundant variables |
+| Imbalance | Stratified 80/20 split and stratified CV folds by single-source × cost band (SMOTE and class weights do not apply to a continuous target) |
+| Leakage control | Split first; winsorizing limits and scaling learned from training data only; test set used once |
+| Tournament | Baseline, linear regression, lasso, random forest, gradient boosting |
+| Tuning | Lasso λ; forest `mtry` and `min.node.size`; boosting depth, learning rate and number of trees (all by 5-fold CV) |
+| Evaluation | Test RMSE, R² and MAE, on the capped and raw targets; predicted-vs-actual and residual plots |
+| Result | `r best_name` best (RMSE `r round(r[best_name, "RMSE"], 2)`, R² `r round(r[best_name, "R2"], 2)`), with all models close; single-source status is the dominant predictor |
+
+```{r session}
+sessionInfo()
+```
