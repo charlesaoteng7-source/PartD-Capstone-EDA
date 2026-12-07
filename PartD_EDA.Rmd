@@ -1,0 +1,632 @@
+---
+title: "Exploratory Data Analysis and Pre-ML Diagnostics"
+subtitle: "Capstone: What Drove Medicare Part D Spending, 2019–2023?"
+author: "Charles Oteng"
+date: "December 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+# Global chunk options: show code, hide package startup messages, consistent figure size
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.8, fig.align = "center")
+```
+
+# Introduction
+
+## Research question
+
+My capstone asks whether **high-cost drugs drove the growth in Medicare Part D spending** between 2019 and 2023, or whether **market competition** (single-source vs. multi-source drugs) matters more. The machine learning stage uses double machine learning (DoubleML) and a causal forest, with:
+
+* **Outcome (Y):** annualized growth in a drug's **real (inflation-adjusted) price**, 2019–2023, in percent per year.
+* **Treatment (D):** whether the drug was **single-source** in 2019 (exactly one manufacturer with Part D spending) vs. multi-source.
+* **Covariates (X):** 2019 characteristics of each drug: spending, claims, beneficiaries, dosage units, and cost per beneficiary.
+
+Before fitting those models, this notebook checks the structure and quality of the data: distributions, relationships, formal tests of the main hypotheses, and three problems that can quietly break ML models (missing values and outliers, multicollinearity, and class imbalance in the treatment).
+
+## Data
+
+The data come from the **CMS Medicare Part D Spending by Drug** dataset (2019–2023), cleaned for the capstone and saved in `PartD_Tableau_Data.xlsx`:
+
+| Sheet | Contents |
+|---|---|
+| `drug_year` | One row per drug (generic name) per year: spending, claims, beneficiaries, dosage units, real spending in 2023 dollars (CPI-U), fixed 2019 cost band, single-source flag. |
+| `drug_level` | One row per drug in the analytic sample, with 2019–2023 growth rates. |
+
+Spending is **gross** (before manufacturer rebates). Brand and generic rows are combined under one generic name, and medical supplies were removed.
+
+## Setup
+
+```{r packages}
+# Packages used in this notebook (all on CRAN)
+library(readxl)    # read the Excel workbook
+library(dplyr)     # data manipulation
+library(tidyr)     # reshaping
+library(ggplot2)   # plots
+library(car)       # variance inflation factors (VIF)
+library(knitr)     # tables
+
+set.seed(2026)     # makes any random steps reproducible
+
+# Path to the data; keep the workbook in the same folder as this .Rmd
+data_file <- "PartD_Tableau_Data.xlsx"
+
+# A consistent plot theme and colors (purple = single-source, blue = multi-source)
+theme_set(theme_minimal(base_size = 12))
+src_cols <- c("Single-source" = "#7B4EA3", "Multi-source" = "#4682B4")
+```
+
+```{r load}
+drug_year  <- read_excel(data_file, sheet = "drug_year")
+drug_level <- read_excel(data_file, sheet = "drug_level")
+
+cat("drug_year: ", nrow(drug_year), "rows,", n_distinct(drug_year$drug), "drugs\n")
+cat("drug_level:", nrow(drug_level), "rows\n")
+```
+
+# Data Integrity: Missing Values and Outliers
+
+I start with integrity because every later statistic depends on it. Problems found here decide which rows enter the analytic sample.
+
+## Missing values
+
+```{r missing}
+# Count missing values in every column of the full drug-year panel
+miss <- sapply(drug_year, function(x) sum(is.na(x)))
+kable(data.frame(column = names(miss), n_missing = miss,
+                 pct_missing = round(100 * miss / nrow(drug_year), 2)),
+      row.names = FALSE, caption = "Missing values in the drug-year panel")
+```
+
+Only `beneficiaries` has missing values. Let's check where they occur.
+
+```{r missing-where}
+na_bene <- drug_year %>% filter(is.na(beneficiaries))
+
+# Are the missing rows small drugs? Compare their claim counts with the rest
+drug_year %>%
+  mutate(bene_missing = is.na(beneficiaries)) %>%
+  group_by(bene_missing) %>%
+  summarise(rows = n(), median_claims = median(claims), max_claims = max(claims)) %>%
+  kable(caption = "Claims for rows with and without beneficiary counts")
+
+# How many of the missing rows fall in the 2019 analytic cost bands?
+table(na_bene$cost_band)
+```
+
+**Interpretation.** The missing beneficiary counts are not random. CMS **suppresses beneficiary counts below 11** to protect patient privacy, so these rows are very small drugs (note the low median claim count). This is *missing not at random*, so imputing a mean or median would invent counts that are systematically too high. Most of the missing rows belong to drugs outside the analytic sample (new drugs not sold in 2019, or CMS-flagged drugs). The few rows labeled with an analytic cost band are from **2020–2023**, not 2019; the model covariates use only 2019 values, which are complete, because a drug needs a 2019 beneficiary count to get a cost-per-beneficiary band at all.
+
+**Strategy: deletion, not imputation.** The affected rows are left out of the covariates (which use 2019 only), and they account for a negligible share of spending. Imputing them would add noise without adding information.
+
+## Unbalanced panel: drugs that enter or leave
+
+```{r panel}
+years_present <- drug_year %>% count(drug, name = "years_present")
+kable(count(years_present, years_present, name = "n_drugs"),
+      caption = "Number of years each drug appears (out of 5)")
+```
+
+**Interpretation.** Most drugs appear in all five years, but some enter after 2019 (new launches) or leave before 2023. The outcome is growth **from 2019 to 2023**, so it is only defined for drugs present at both endpoints. Imputing a launch-year price for a drug that did not exist in 2019 would be meaningless, so the sample is restricted to drugs present in both years (complete cases on the outcome). New drugs are a real part of spending growth, but that question is handled separately in the capstone's spending decomposition.
+
+## Building the analytic sample
+
+```{r sample}
+# 2019 covariates for each drug, taken from the drug-year panel
+x2019 <- drug_year %>%
+  filter(year == 2019) %>%
+  select(drug, n_mftr_2019, spending, claims, beneficiaries, dosage_units)
+
+# Join the outcome table (one row per drug) to its 2019 covariates
+df <- drug_level %>%
+  inner_join(x2019, by = "drug") %>%
+  mutate(
+    single_source = factor(single_source, levels = c("Multi-source", "Single-source")),
+    treat         = as.integer(single_source == "Single-source"),
+    cost_band     = factor(cost_band, levels = c("Low-cost (<25th)", "25th-<75th",
+                                                 "75th-<95th", "High-cost (95th-<99th)")),
+    # Log transforms for heavily right-skewed counts and dollars
+    log_spend          = log(spending),
+    log_claims         = log(claims),
+    log_bene           = log(beneficiaries),
+    log_units          = log(dosage_units),
+    log_per_bene       = log(per_bene_2019),
+    log_cost_per_claim = log(spending / claims),
+    log_units_per_claim = log(dosage_units / claims)
+  )
+
+cat("Analytic sample:", nrow(df), "drugs\n")
+cat("Missing values in analytic sample:", sum(is.na(df)), "\n")
+kable(count(df, cost_band), caption = "Drugs per 2019 cost band")
+```
+
+The sample has **`r nrow(df)` drugs** and no missing values. Drugs flagged by CMS and the top 1% by cost per beneficiary were excluded earlier in the capstone pipeline, as were drugs not sold in 2019.
+
+## Outliers
+
+```{r outliers}
+# IQR rule: values beyond 1.5 * IQR from the quartiles are flagged as outliers
+iqr_flag <- function(x) {
+  q <- quantile(x, c(.25, .75)); i <- diff(q)
+  x < q[1] - 1.5 * i | x > q[2] + 1.5 * i
+}
+
+out_tab <- data.frame(
+  variable   = c("price_growth_pct", "spend_growth_pct", "per_bene_2019", "spending"),
+  n_outliers = c(sum(iqr_flag(df$price_growth_pct)), sum(iqr_flag(df$spend_growth_pct)),
+                 sum(iqr_flag(df$per_bene_2019)),    sum(iqr_flag(df$spending))),
+  min = c(min(df$price_growth_pct), min(df$spend_growth_pct), min(df$per_bene_2019), min(df$spending)),
+  max = c(max(df$price_growth_pct), max(df$spend_growth_pct), max(df$per_bene_2019), max(df$spending))
+)
+out_tab$pct_outliers <- round(100 * out_tab$n_outliers / nrow(df), 1)
+kable(out_tab, digits = 1, caption = "IQR outliers (1.5 x IQR rule)")
+
+# The most extreme price movers
+df %>% arrange(desc(abs(price_growth_pct))) %>%
+  select(drug, cost_band, single_source, price_growth_pct) %>%
+  head(8) %>% kable(digits = 1, caption = "Largest absolute real price growth, % per year")
+```
+
+```{r outlier-plot, fig.height=3.5}
+ggplot(df, aes(x = price_growth_pct, y = single_source, fill = single_source)) +
+  geom_boxplot(outlier.alpha = 0.4, width = 0.5) +
+  scale_fill_manual(values = src_cols, guide = "none") +
+  labs(x = "Real price growth, % per year (2019–2023)", y = NULL,
+       title = "Price growth has long tails in both directions")
+```
+
+**Interpretation.** Dollar variables (`spending`, `per_bene_2019`) have many IQR "outliers" only because they are extremely right-skewed; on the log scale used for modeling these points are ordinary. Price growth has genuine extreme values in both tails (large price drops after generic entry and large increases for some single-source drugs).
+
+**Strategy: keep and winsorize, not delete.** These extremes are real market events, not data errors (the obvious errors were already removed by excluding CMS-flagged rows and the top 1%). Deleting them would throw away the very drugs the research question is about and bias the sample toward stable prices. Instead I:
+
+1. use **log transforms** for skewed covariates,
+2. create a **winsorized outcome** (capped at the 1st and 99th percentiles) so that a handful of points cannot dominate squared-error models, and
+3. use **robust tests** (Wilcoxon, Kruskal-Wallis) alongside the parametric ones in Section 4.
+
+```{r winsorize}
+winsorize <- function(x, p = c(.01, .99)) {
+  lim <- quantile(x, p); pmin(pmax(x, lim[1]), lim[2])
+}
+df <- df %>% mutate(price_growth_w = winsorize(price_growth_pct),
+                    spend_growth_w = winsorize(spend_growth_pct))
+
+cat("Price growth capped to [", round(min(df$price_growth_w), 1), ",",
+    round(max(df$price_growth_w), 1), "] % per year;",
+    sum(df$price_growth_w != df$price_growth_pct), "values changed\n")
+```
+
+# Exploratory Data Analysis
+
+## Descriptive statistics
+
+```{r descriptives}
+describe <- function(x) c(n = length(x), mean = mean(x), median = median(x),
+                          sd = sd(x), IQR = IQR(x), min = min(x), max = max(x))
+
+vars <- c("price_growth_pct", "spend_growth_pct", "per_bene_2019",
+          "spending", "claims", "beneficiaries", "dosage_units")
+desc <- t(sapply(df[vars], describe))
+kable(desc, digits = 2, format.args = list(big.mark = ","),
+      caption = "Descriptive statistics, analytic sample (2019 values for covariates)")
+```
+
+```{r descriptives-group}
+df %>%
+  group_by(single_source) %>%
+  summarise(n = n(),
+            mean_price_growth   = mean(price_growth_pct),
+            median_price_growth = median(price_growth_pct),
+            sd_price_growth     = sd(price_growth_pct),
+            IQR_price_growth    = IQR(price_growth_pct),
+            median_cost_per_bene = median(per_bene_2019)) %>%
+  kable(digits = 2, format.args = list(big.mark = ","),
+        caption = "Real price growth (% per year) by market structure")
+```
+
+**Interpretation.** The typical drug's real price **fell** between 2019 and 2023 (negative mean and median), which means most nominal price increases did not keep up with inflation. Dollar variables are strongly right-skewed: means are many times larger than medians, and standard deviations exceed means. This supports using medians and IQRs for description and log scales for modeling. Single-source drugs had higher price growth than multi-source drugs and much higher 2019 cost per beneficiary, so cost and competition are tangled together. Separating them is the job of the causal models.
+
+## Visual distributions
+
+### Target variable
+
+```{r target-dist}
+ggplot(df, aes(x = price_growth_pct)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 60, fill = "grey70", color = "white") +
+  geom_density(color = "#17223B", linewidth = 0.8) +
+  geom_vline(xintercept = median(df$price_growth_pct), linetype = "dashed") +
+  coord_cartesian(xlim = c(-30, 30)) +
+  labs(x = "Real price growth, % per year", y = "Density",
+       title = "Distribution of the outcome: real price growth",
+       subtitle = "Dashed line = median; x-axis zoomed to -30% to 30%")
+```
+
+```{r target-by-group}
+ggplot(df, aes(x = price_growth_w, fill = single_source)) +
+  geom_density(alpha = 0.55) +
+  scale_fill_manual(values = src_cols, name = NULL) +
+  labs(x = "Real price growth, % per year (winsorized)", y = "Density",
+       title = "Single-source drugs sit to the right of multi-source drugs")
+```
+
+**Interpretation.** The outcome is roughly bell-shaped around a small negative value but with heavy tails, so it is not normally distributed. The single-source distribution is shifted to the right of the multi-source distribution, a visual preview of the hypothesis tested in Section 4.
+
+### Key features
+
+```{r feature-dist, fig.height=6}
+df %>%
+  select(log_spend, log_claims, log_bene, log_units, log_per_bene, log_units_per_claim) %>%
+  pivot_longer(everything()) %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 40, fill = "#4682B4", color = "white") +
+  facet_wrap(~ name, scales = "free", ncol = 3) +
+  labs(x = "Natural log", y = "Count", title = "2019 covariates on the log scale")
+```
+
+```{r feature-raw-vs-log, fig.height=3.5}
+# Why logs? Raw spending vs. log spending
+p_raw <- df %>% transmute(scale = "Raw (billions $)", value = spending / 1e9)
+p_log <- df %>% transmute(scale = "Log", value = log_spend)
+bind_rows(p_raw, p_log) %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 50, fill = "grey60", color = "white") +
+  facet_wrap(~ scale, scales = "free") +
+  labs(x = NULL, y = "Count", title = "2019 spending: raw vs. log scale")
+```
+
+```{r band-box}
+ggplot(df, aes(x = cost_band, y = price_growth_w, fill = cost_band)) +
+  geom_boxplot(outlier.alpha = 0.3) +
+  scale_fill_brewer(palette = "Blues", guide = "none") +
+  labs(x = "2019 cost band (spending per beneficiary)",
+       y = "Real price growth, % per year (winsorized)",
+       title = "Price growth by 2019 cost band")
+```
+
+**Interpretation.** Raw spending is so skewed that almost every drug sits in the first bar; on the log scale the covariates are close to symmetric, which suits both linear and tree-based learners. Across cost bands, median price growth rises from the low-cost band toward the higher bands, but the boxes overlap heavily.
+
+## Correlation
+
+```{r corr}
+num_vars <- c("price_growth_pct", "spend_growth_pct", "log_spend", "log_claims",
+              "log_bene", "log_units", "log_per_bene", "cost_pctile",
+              "log_cost_per_claim", "log_units_per_claim", "treat")
+cm <- cor(df[num_vars], method = "spearman")
+
+as.data.frame(as.table(cm)) %>%
+  ggplot(aes(Var1, Var2, fill = Freq)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", Freq)), size = 2.8) +
+  scale_fill_gradient2(low = "#B22222", mid = "white", high = "#4682B4",
+                       midpoint = 0, limits = c(-1, 1), name = "Spearman r") +
+  labs(x = NULL, y = NULL, title = "Spearman correlation matrix") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+I use **Spearman** (rank) correlation because the variables are skewed and have outliers; it measures monotonic association without assuming linearity.
+
+```{r scatter}
+ggplot(df, aes(x = log_per_bene, y = price_growth_w, color = single_source)) +
+  geom_point(alpha = 0.45, size = 1.4) +
+  geom_smooth(method = "loess", se = FALSE, linewidth = 1) +
+  scale_color_manual(values = src_cols, name = NULL) +
+  labs(x = "log(2019 spending per beneficiary)",
+       y = "Real price growth, % per year (winsorized)",
+       title = "Price growth vs. 2019 cost, by market structure")
+```
+
+**Interpretation.**
+
+* **Outcome relationships.** Price growth correlates positively with single-source status (`treat`) and with cost per beneficiary. The scatterplot shows why these are hard to separate: single-source drugs are concentrated at high cost. Within a given cost level, though, the single-source curve sits above the multi-source curve, which points to competition rather than cost tier.
+* **Among the covariates,** the size measures (`log_spend`, `log_claims`, `log_bene`, `log_units`) are very highly correlated with each other, and `cost_pctile` is just the rank of `log_per_bene` (correlation of 1.00). This is a warning sign for multicollinearity, which Section 5 diagnoses formally.
+
+# Hypothesis Testing
+
+I test four hypotheses tied directly to the research question. The significance level is **α = 0.05**. For each, I run a parametric test and a rank-based (non-parametric) check, because Section 3 showed the outcome is heavy-tailed.
+
+## Test 1: Do single-source drugs have higher real price growth? (Welch t-test)
+
+* **H0:** Mean real price growth is the same for single-source and multi-source drugs (μ_single = μ_multi).
+* **H1:** Mean real price growth differs between the two groups (μ_single ≠ μ_multi).
+
+I use **Welch's t-test** because it does not assume equal variances in the two groups.
+
+```{r ttest}
+t1 <- t.test(price_growth_pct ~ single_source, data = df, var.equal = FALSE)
+t1
+
+# Robustness check: Wilcoxon rank-sum test (no normality assumption)
+w1 <- wilcox.test(price_growth_pct ~ single_source, data = df)
+w1
+
+# Effect size: Cohen's d using the pooled SD
+grp  <- split(df$price_growth_pct, df$single_source)
+d_coh <- (mean(grp[["Single-source"]]) - mean(grp[["Multi-source"]])) /
+         sqrt((var(grp[["Single-source"]]) + var(grp[["Multi-source"]])) / 2)
+cat("Cohen's d =", round(d_coh, 2), "\n")
+```
+
+```{r ttest-interp, echo=FALSE}
+diff_pts <- mean(grp[["Single-source"]]) - mean(grp[["Multi-source"]])
+```
+
+**Interpretation.** Single-source drugs had real price growth about **`r round(diff_pts, 1)` percentage points per year higher** than multi-source drugs. The p-value (`r format.pval(t1$p.value, digits = 3)`) is far below 0.05, so I **reject H0**: if market structure had no association with price growth, a gap this large would almost never appear by chance. The Wilcoxon test agrees (p = `r format.pval(w1$p.value, digits = 3)`), so the result does not depend on outliers or normality. This test shows an *association*, not a cause; single-source drugs also differ in cost and size, which the DoubleML models adjust for.
+
+## Test 2: Does price growth differ across cost bands? (Welch ANOVA)
+
+This is the capstone's headline question: did high-cost drugs see faster price growth?
+
+* **H0:** Mean real price growth is equal across all four 2019 cost bands.
+* **H1:** At least one cost band has a different mean.
+
+```{r anova}
+a2 <- oneway.test(price_growth_pct ~ cost_band, data = df, var.equal = FALSE)
+a2
+
+# Robustness check: Kruskal-Wallis rank test
+k2 <- kruskal.test(price_growth_pct ~ cost_band, data = df)
+k2
+
+df %>% group_by(cost_band) %>%
+  summarise(n = n(), mean = mean(price_growth_pct), median = median(price_growth_pct)) %>%
+  kable(digits = 2, caption = "Real price growth by cost band, % per year")
+```
+
+```{r anova-within}
+# Does the cost-band difference survive within market structure?
+# Run the same Kruskal-Wallis test separately for multi-source and single-source drugs
+df %>% group_by(single_source) %>%
+  summarise(n = n(),
+            kruskal_p = kruskal.test(price_growth_pct ~ cost_band)$p.value) %>%
+  kable(digits = 4, caption = "Kruskal-Wallis test of cost band, within each market structure")
+```
+
+**Interpretation.** The p-value (`r format.pval(a2$p.value, digits = 3)`) is below 0.05, so I **reject H0**: mean price growth is not the same in every cost band. But the pattern is not "higher cost, faster growth". The low-cost band actually grew faster than the 25th–75th band, and the jump happens at the 75th percentile, which is exactly where the share of single-source drugs jumps (Test 3). Cost band still matters within each market-structure group (both within-group p-values < 0.05), but Test 4 shows the direction differs between the groups. So cost band alone is a poor summary of what drove price growth. This motivates the causal forest in the capstone, which estimates the single-source effect separately within each cost band.
+
+## Test 3: Is market structure independent of cost band? (Chi-square test)
+
+* **H0:** Single-source status is independent of 2019 cost band.
+* **H1:** Single-source status and cost band are associated.
+
+```{r chisq}
+tab3 <- table(df$cost_band, df$single_source)
+tab3
+round(prop.table(tab3, 1) * 100, 1)   # row percentages
+
+c3 <- chisq.test(tab3)
+c3
+c3$expected   # all expected counts should be >= 5 for the test to be valid
+
+cramers_v <- sqrt(unname(c3$statistic) / (sum(tab3) * (min(dim(tab3)) - 1)))
+cat("Cramer's V =", round(cramers_v, 2), "\n")
+```
+
+**Interpretation.** The share of single-source drugs climbs steeply with cost band. The p-value (`r format.pval(c3$p.value, digits = 3)`) is far below 0.05, so I **reject H0**: market structure and cost are strongly associated (Cramér's V = `r round(cramers_v, 2)`). All expected counts are at least 5, so the test is valid. This is the core identification challenge of the capstone: a simple comparison of high-cost and low-cost drugs mixes up the effect of cost with the effect of competition. It is also the source of the treatment imbalance analyzed in Section 6.
+
+## Test 4: Is 2019 cost correlated with price growth? (Spearman correlation)
+
+* **H0:** There is no monotonic association between 2019 spending per beneficiary and real price growth (ρ = 0).
+* **H1:** There is a monotonic association (ρ ≠ 0).
+
+```{r spearman}
+s_all <- cor.test(df$per_bene_2019, df$price_growth_pct, method = "spearman", exact = FALSE)
+s_all
+
+# The same correlation within each market-structure group
+df %>% group_by(single_source) %>%
+  summarise(n = n(),
+            rho = cor(per_bene_2019, price_growth_pct, method = "spearman"),
+            p_value = cor.test(per_bene_2019, price_growth_pct,
+                               method = "spearman", exact = FALSE)$p.value) %>%
+  kable(digits = 4, caption = "Spearman correlation of 2019 cost with price growth, by group")
+```
+
+**Interpretation.** Across all drugs the correlation is moderate and positive (ρ = `r round(s_all$estimate, 2)`, p = `r format.pval(s_all$p.value, digits = 3)`), so I **reject H0**: costlier drugs tended to have faster real price growth. Within groups, however, the link is weak and points in **opposite directions**: slightly negative for multi-source drugs and slightly positive for single-source drugs. The overall positive correlation therefore comes mostly from composition: expensive drugs are usually single-source, and single-source drugs raise prices faster. High cost is largely standing in for lack of competition, which is the capstone's central finding.
+
+# Multicollinearity
+
+Highly correlated covariates make linear-model coefficients unstable and hard to interpret, and in DoubleML they can weaken the nuisance models. I check this with the correlation matrix (Section 3.3) and **Variance Inflation Factors (VIF)**. A common rule of thumb: VIF > 5 is a concern, VIF > 10 is serious.
+
+## Exact linear dependence
+
+Some candidate features are exact combinations of others, for example:
+
+* `log_spend = log_claims + log_cost_per_claim`
+* `log_per_bene = log_spend − log_bene`
+
+Putting all of them in one model makes the design matrix singular. R's `alias()` finds these exact dependencies:
+
+```{r alias}
+m_all <- lm(price_growth_pct ~ log_spend + log_claims + log_bene + log_units +
+              log_per_bene + log_cost_per_claim + cost_pctile, data = df)
+alias(m_all)$Complete
+```
+
+The rows show which coefficients R could not estimate because they are exact linear combinations of the others. These are dropped automatically, and VIF cannot even be computed for this model.
+
+## VIF on the full (non-aliased) feature set
+
+```{r vif-full}
+m_full <- lm(price_growth_pct ~ log_spend + log_claims + log_bene + log_units +
+               cost_pctile + treat, data = df)
+vif_full <- vif(m_full)
+kable(data.frame(feature = names(vif_full), VIF = round(vif_full, 1)), row.names = FALSE,
+      caption = "VIF before remediation")
+```
+
+**Diagnosis.** Spending, claims and beneficiaries have VIFs far above 10, and `cost_pctile` is also above 10. Dosage units is borderline (just above 5). The size measures all capture "how big is this drug in Part D" (claims and beneficiaries have r = 0.98), so each is largely predicted by the others.
+
+## Remediation: re-express features as ratios and drop redundant ones
+
+I replace the overlapping size measures with **one size measure plus ratios** that each carry distinct information:
+
+| Kept feature | Meaning |
+|---|---|
+| `log_claims` | Volume: how many prescriptions |
+| `log_per_bene` | Cost tier: annual spending per patient |
+| `log_units_per_claim` | Dose intensity: units dispensed per prescription |
+
+Dropped: `log_spend`, `log_bene`, `log_units` (fully captured by the kept volume and ratio terms), `cost_pctile` (a rank of `log_per_bene`, r = 1.00), and `log_cost_per_claim` (r = 0.97 with cost per beneficiary). I also drop the **`glp1`** indicator for a different reason: only one GLP-1 drug is in the analytic sample, so the feature has near-zero variance and cannot be learned (GLP-1s are covered separately in the capstone's spending decomposition).
+
+I also drop **`n_mftr_2019`**. It is not a collinearity problem in the usual sense, but the treatment is *defined* from it (single-source means `n_mftr_2019 == 1`), so including it as a covariate would leak the treatment into the controls.
+
+```{r vif-reduced}
+m_red <- lm(price_growth_pct ~ log_claims + log_per_bene + log_units_per_claim +
+              treat, data = df)
+vif_red <- vif(m_red)
+kable(data.frame(feature = names(vif_red), VIF = round(vif_red, 2)), row.names = FALSE,
+      caption = "VIF after remediation")
+
+cat("Largest VIF before:", round(max(vif_full), 1), " | after:", round(max(vif_red), 2), "\n")
+```
+
+**Result.** After re-expressing features as ratios, every VIF is well below 5, so the remaining covariates each carry distinct information. As an extra safeguard, the capstone's DoubleML models use **flexible machine learners** (random forests via `mlr3`/`ranger`; a lasso learner is a regularized alternative), which handle any remaining correlation between covariates without unstable estimates.
+
+# Class Imbalance in the Treatment
+
+My outcome is continuous (a regression problem), so classic target imbalance does not apply. The variable that behaves like a class label is the **treatment**: single-source vs. multi-source. In DoubleML, a classifier predicts the treatment (the **propensity score**), and the treatment-effect estimate is only reliable where both groups are represented at similar covariate values (the **overlap** or positivity condition). Imbalance therefore matters a lot here.
+
+## Overall and within-band balance
+
+```{r balance}
+df %>% count(single_source) %>% mutate(pct = round(100 * n / sum(n), 1)) %>%
+  kable(caption = "Treatment balance, full sample")
+
+df %>% count(cost_band, single_source) %>%
+  group_by(cost_band) %>% mutate(pct = round(100 * n / sum(n), 1)) %>%
+  pivot_wider(id_cols = cost_band, names_from = single_source, values_from = c(n, pct)) %>%
+  kable(caption = "Treatment balance within each cost band")
+
+df %>% count(glp1) %>% kable(caption = "GLP-1 indicator")
+```
+
+```{r balance-plot, fig.height=3.8}
+df %>% count(cost_band, single_source) %>%
+  ggplot(aes(x = cost_band, y = n, fill = single_source)) +
+  geom_col(position = "fill") +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = src_cols, name = NULL) +
+  labs(x = "2019 cost band", y = "Share of drugs",
+       title = "Overall balanced, but severely imbalanced within cost bands")
+```
+
+**Diagnosis.** Overall the split is close to 50/50, so the sample looks balanced. **Within cost bands it is not:** low-cost drugs are mostly multi-source, while in the two highest bands roughly 9 in 10 drugs are single-source. In the high-cost band there are only 5 multi-source comparison drugs. (The GLP-1 indicator is the extreme case: one drug, which is why it was dropped in Section 5.) This *conditional* imbalance is what matters for causal estimation, because it means some covariate regions have almost no comparison drugs.
+
+## Propensity scores and overlap
+
+I estimate the probability of being single-source from the reduced covariates, using **class weights** so each group contributes equally to the fit (weights are inversely proportional to group size).
+
+```{r propensity}
+# Class weights: each class gets total weight N/2
+w_class <- ifelse(df$treat == 1, nrow(df) / (2 * sum(df$treat == 1)),
+                                 nrow(df) / (2 * sum(df$treat == 0)))
+
+ps_model <- glm(treat ~ log_claims + log_per_bene + log_units_per_claim,
+                data = df, family = quasibinomial(), weights = w_class)
+df$pscore <- predict(ps_model, type = "response")
+
+summary(df$pscore)
+```
+
+```{r overlap-plot}
+ggplot(df, aes(x = pscore, fill = single_source)) +
+  geom_histogram(bins = 40, alpha = 0.6, position = "identity") +
+  geom_vline(xintercept = c(0.05, 0.95), linetype = "dashed") +
+  scale_fill_manual(values = src_cols, name = NULL) +
+  labs(x = "Estimated propensity score: P(single-source | X)", y = "Count",
+       title = "Overlap of propensity scores",
+       subtitle = "Dashed lines = trimming thresholds (0.05, 0.95)")
+```
+
+**Interpretation.** Most drugs fall in a region where both groups are present, but there are tails near 0 (drugs that are almost certainly multi-source, such as cheap, high-volume generics) and near 1 (expensive specialty drugs with no competitors). Treatment effects in those tails rest on very few comparison drugs.
+
+## Remediation: trimming and inverse-probability weighting
+
+I use a two-part strategy suited to causal ML, in place of resampling:
+
+1. **Trim** drugs with propensity scores outside [0.05, 0.95], where overlap is too thin to support a comparison.
+2. **Reweight** the remaining drugs with inverse-probability weights (IPW) so the two groups have similar covariate distributions.
+
+**Why not SMOTE or undersampling?** SMOTE creates synthetic drugs by interpolating between real ones. That is useful for prediction, but in a causal analysis it invents observations with made-up outcomes and distorts the very covariate distribution we are trying to balance. Undersampling would discard real drugs from a sample of only about 1,200. Trimming and weighting keep the data real and target the actual problem, which is overlap.
+
+```{r trim}
+df_trim <- df %>% filter(pscore >= 0.05, pscore <= 0.95)
+cat("Dropped by trimming at [0.05, 0.95]:", nrow(df) - nrow(df_trim), "of", nrow(df), "drugs\n")
+cat("Would be dropped at DoubleML's default [0.01, 0.99]:",
+    sum(df$pscore < 0.01 | df$pscore > 0.99), "drugs\n")
+kable(count(df, cost_band, trimmed = !(pscore >= 0.05 & pscore <= 0.95)) %>%
+        pivot_wider(names_from = trimmed, values_from = n, values_fill = 0,
+                    names_prefix = "trimmed_"),
+      caption = "Trimmed drugs by cost band")
+
+# IPW weights on the trimmed sample (stabilized by the treatment share)
+p_treat <- mean(df_trim$treat)
+df_trim$ipw <- ifelse(df_trim$treat == 1, p_treat / df_trim$pscore,
+                                          (1 - p_treat) / (1 - df_trim$pscore))
+```
+
+To check whether the fix worked, I compare **standardized mean differences (SMD)** between the groups before and after. An absolute SMD below 0.1 is the usual standard for good balance.
+
+```{r smd}
+smd <- function(x, t, w = rep(1, length(x))) {
+  m1 <- weighted.mean(x[t == 1], w[t == 1]); m0 <- weighted.mean(x[t == 0], w[t == 0])
+  v1 <- var(x[t == 1]); v0 <- var(x[t == 0])
+  (m1 - m0) / sqrt((v1 + v0) / 2)
+}
+covs <- c("log_claims", "log_per_bene", "log_units_per_claim")
+smd_tab <- data.frame(
+  covariate          = covs,
+  before             = sapply(covs, function(v) smd(df[[v]], df$treat)),
+  trimmed            = sapply(covs, function(v) smd(df_trim[[v]], df_trim$treat)),
+  trimmed_plus_IPW   = sapply(covs, function(v) smd(df_trim[[v]], df_trim$treat, df_trim$ipw))
+)
+kable(smd_tab, digits = 3, row.names = FALSE,
+      caption = "Standardized mean differences (single minus multi-source)")
+```
+
+```{r smd-plot, fig.height=3.2}
+smd_tab %>% pivot_longer(-covariate, names_to = "stage", values_to = "smd") %>%
+  mutate(stage = factor(stage, levels = c("before", "trimmed", "trimmed_plus_IPW"))) %>%
+  ggplot(aes(x = abs(smd), y = covariate, color = stage)) +
+  geom_point(size = 3) +
+  geom_vline(xintercept = 0.1, linetype = "dashed") +
+  scale_color_manual(values = c("#B22222", "#E69F00", "#1B9E77"), name = NULL) +
+  labs(x = "|Standardized mean difference|", y = NULL,
+       title = "Covariate balance before and after remediation")
+```
+
+**Result.** Before remediation, the groups differ sharply (SMDs above 1 for volume and cost per beneficiary). Trimming alone helps only partly; trimming plus IPW brings cost per beneficiary and units per claim below 0.1, and volume (`log_claims`) to just above it. That remaining gap is small, and DoubleML also adjusts for the covariates in the outcome model, so the estimate stays protected (it is doubly robust).
+
+**Trade-off.** The [0.05, 0.95] rule drops about one in five drugs, including most of the high-cost band, because almost every high-cost drug is single-source. That makes the estimate more reliable but narrows who it describes. I will therefore use the stricter rule for the main estimate and report DoubleML's default [0.01, 0.99] trimming as a sensitivity check. For the DoubleML stage I will carry these choices forward by (a) setting propensity-score trimming in `DoubleMLIRM` (`trimming_threshold`), (b) using **stratified cross-fitting folds** so each fold keeps the single-source share, and (c) reporting effects by cost band, since the causal forest can show where estimates rest on few comparison drugs (for example, the small multi-source group in the high-cost band).
+
+# Summary and Model-Ready Data
+
+| Check | Finding | Action |
+|---|---|---|
+| Missing values | Beneficiary counts missing only where CMS suppresses small counts (<11); none in the 2019 covariates of the analytic sample | Exclude (missing not at random); no imputation |
+| Unbalanced panel | Some drugs enter or leave 2019–2023 | Restrict to drugs present in both 2019 and 2023 (outcome defined at endpoints) |
+| Outliers | Real, extreme price movements in both tails; skewed dollar values | Keep; log-transform covariates; winsorize outcome at 1%/99%; robust tests |
+| Hypothesis tests | Single-source drugs have significantly higher real price growth; market structure strongly tied to cost band | Supports estimating the competition effect while controlling for cost |
+| Multicollinearity | Exact dependencies and very high VIFs among size measures; `n_mftr_2019` leaks treatment; `glp1` near-zero variance | Keep one size measure plus ratios (all VIF < 5); drop leaking and near-constant variables; regularized learners |
+| Treatment imbalance | ~50/50 overall but severe within cost bands; thin overlap in the tails | Class-weighted propensity model, trim to [0.05, 0.95] (sensitivity at [0.01, 0.99]), IPW; stratified folds in DoubleML |
+
+```{r export}
+# Save the model-ready dataset for the DoubleML / causal forest notebook
+model_ready <- df %>%
+  mutate(trimmed_out = pscore < 0.05 | pscore > 0.95) %>%
+  select(drug, cost_band, single_source, treat,
+         price_growth_pct, price_growth_w, spend_growth_pct, spend_growth_w,
+         log_claims, log_per_bene, log_units_per_claim,
+         pscore, trimmed_out)
+write.csv(model_ready, "partd_model_ready.csv", row.names = FALSE)
+cat("Saved partd_model_ready.csv:", nrow(model_ready), "rows,", ncol(model_ready), "columns\n")
+```
+
+```{r session}
+sessionInfo()   # package versions, for reproducibility
+```
